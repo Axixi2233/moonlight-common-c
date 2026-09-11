@@ -100,6 +100,10 @@ typedef struct _STREAM_CONFIGURATION {
     // in /launch and /resume requests.
     char remoteInputAesKey[16];
     char remoteInputAesIv[16];
+    // Local ENet throttle RTT tolerance in milliseconds. Zero preserves the default.
+    // Configure per connection; this is not sent to the host PC. Rebuild consumers
+    // with this header when updating the library, as the struct size has changed.
+    int controlStreamRttToleranceMs;
 } STREAM_CONFIGURATION, *PSTREAM_CONFIGURATION;
 
 // Use this function to zero the stream configuration when allocated on the stack or heap
@@ -580,6 +584,10 @@ const char* LiGetStageName(int stage);
 // ENet for the control stream (very old versions), or if the ENet peer is not connected.
 // This function may only be called between LiStartConnection() and LiStopConnection().
 bool LiGetEstimatedRttInfo(uint32_t* estimatedRtt, uint32_t* estimatedRttVariance);
+
+// Returns the applied local RTT tolerance, or -1 if no ENet control peer is connected.
+// Call only while a connection is active, before LiStopConnection().
+int LiGetControlStreamRttToleranceMs(void);
 
 // This function queues a relative mouse move event to be sent to the remote server.
 int LiSendMouseMoveEvent(short deltaX, short deltaY);

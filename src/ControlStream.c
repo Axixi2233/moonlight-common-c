@@ -1836,6 +1836,17 @@ bool LiGetEstimatedRttInfo(uint32_t* estimatedRtt, uint32_t* estimatedRttVarianc
     return ret;
 }
 
+int LiGetControlStreamRttToleranceMs(void) {
+    int toleranceMs = -1;
+
+    PltLockMutex(&enetMutex);
+    if (peer != NULL && peer->state == ENET_PEER_STATE_CONNECTED) {
+        toleranceMs = (int)peer->packetThrottleRttTolerance;
+    }
+    PltUnlockMutex(&enetMutex);
+    return toleranceMs;
+}
+
 // Starts the control stream
 int startControlStream(void) {
     int err;
@@ -1882,6 +1893,9 @@ int startControlStream(void) {
             client = NULL;
             return -1;
         }
+
+        enet_peer_throttle_rtt_tolerance(peer,
+                StreamConfig.controlStreamRttToleranceMs > 0 ? StreamConfig.controlStreamRttToleranceMs : 0);
 
         // Wait for the connect to complete
         err = serviceEnetHost(client, &event, CONTROL_STREAM_TIMEOUT_SEC * 1000);
