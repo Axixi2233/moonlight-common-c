@@ -3,6 +3,7 @@
 
 #define RTSP_CONNECT_TIMEOUT_SEC 10
 #define RTSP_RECEIVE_TIMEOUT_SEC 15
+#define RTSP_CANCEL_POLL_INTERVAL_MS 100
 #define RTSP_RETRY_DELAY_MS 500
 #define MAX_RTSP_RESPONSE_SIZE (1024 * 1024)
 
@@ -393,6 +394,12 @@ static bool transactRtspMessageTcp(PRTSP_MESSAGE request, PRTSP_MESSAGE response
     char* responseBuffer;
     int responseBufferSize;
     int connectRetries;
+    uint64_t receiveStartedAtMs = 0;
+    uint64_t receiveIdleDeadlineMs;
+    unsigned int interruptedWaits = 0;
+    unsigned int interruptedReads = 0;
+    bool receivingResponse = false;
+    const char* cseq = getOptionContent(request->options, "CSeq");
 
     *error = -1;
     ret = false;
@@ -445,8 +452,30 @@ static bool transactRtspMessageTcp(PRTSP_MESSAGE request, PRTSP_MESSAGE response
     // Read the response until the server closes the connection
     offset = 0;
     responseBufferSize = 0;
+    receiveStartedAtMs = PltGetMillis();
+    receiveIdleDeadlineMs = receiveStartedAtMs + RTSP_RECEIVE_TIMEOUT_SEC * 1000;
+    receivingResponse = true;
+    Limelog("RTSP TCP request sent: method=%s target=%s cseq=%s\n",
+            request->message.request.command, request->message.request.target, cseq != NULL ? cseq : "?");
     for (;;) {
         struct pollfd pfd;
+        uint64_t nowMs = PltGetMillis();
+        int waitMs;
+
+        if (ConnectionInterrupted) {
+            *error = -1;
+            goto Exit;
+        }
+        // Signals and short cancellation polls must not restart the idle timeout.
+        if (nowMs >= receiveIdleDeadlineMs) {
+            *error = ETIMEDOUT;
+            Limelog("RTSP request timed out\n");
+            goto Exit;
+        }
+        waitMs = (int)(receiveIdleDeadlineMs - nowMs);
+        if (waitMs > RTSP_CANCEL_POLL_INTERVAL_MS) {
+            waitMs = RTSP_CANCEL_POLL_INTERVAL_MS;
+        }
 
         if (offset >= responseBufferSize) {
             if ((size_t)offset >= MAX_RTSP_RESPONSE_SIZE) {
@@ -466,22 +495,44 @@ static bool transactRtspMessageTcp(PRTSP_MESSAGE request, PRTSP_MESSAGE response
 
         pfd.fd = sock;
         pfd.events = POLLIN;
-        err = pollSockets(&pfd, 1, RTSP_RECEIVE_TIMEOUT_SEC * 1000);
+        pfd.revents = 0;
+        err = pollSockets(&pfd, 1, waitMs);
         if (err == 0) {
-            *error = ETIMEDOUT;
-            Limelog("RTSP request timed out\n");
-            goto Exit;
+            // Short waits let an explicit connection cancellation take effect.
+            continue;
         }
         else if (err < 0) {
-            *error = LastSocketError();
+            const int socketError = LastSocketError();
+            if (socketError == EINTR) {
+                if (++interruptedWaits == 1) {
+                    Limelog("RTSP TCP wait interrupted, continuing: method=%s cseq=%s elapsed=%llums received=%d\n",
+                            request->message.request.command, cseq != NULL ? cseq : "?",
+                            (unsigned long long)(PltGetMillis() - receiveStartedAtMs), offset);
+                }
+                continue;
+            }
+            *error = socketError;
             Limelog("Failed to wait for RTSP response: %d\n", *error);
             goto Exit;
         }
 
+        if (ConnectionInterrupted) {
+            *error = -1;
+            goto Exit;
+        }
         err = recv(sock, &responseBuffer[offset], responseBufferSize - offset, 0);
         if (err < 0) {
+            const int socketError = LastSocketError();
+            if (socketError == EINTR) {
+                if (++interruptedReads == 1) {
+                    Limelog("RTSP TCP read interrupted, continuing: method=%s cseq=%s elapsed=%llums received=%d\n",
+                            request->message.request.command, cseq != NULL ? cseq : "?",
+                            (unsigned long long)(PltGetMillis() - receiveStartedAtMs), offset);
+                }
+                continue;
+            }
             // Error reading
-            *error = LastSocketError();
+            *error = socketError;
             Limelog("Failed to read RTSP response: %d\n", *error);
             goto Exit;
         }
@@ -497,13 +548,27 @@ static bool transactRtspMessageTcp(PRTSP_MESSAGE request, PRTSP_MESSAGE response
             }
       
             offset += err;
+            // Match the original per-read timeout: only received data starts
+            // a new wait budget, so slow fragmented replies remain supported.
+            receiveIdleDeadlineMs = PltGetMillis() + RTSP_RECEIVE_TIMEOUT_SEC * 1000;
         }
     }
 
     // Decrypt (if necessary) and deserialize the RTSP response
     ret = unsealRtspMessage(responseBuffer, offset, response);
+    if (ret) {
+        *error = 0;
+    }
 
 Exit:
+    if (receivingResponse) {
+        Limelog("RTSP TCP response finished: method=%s target=%s cseq=%s parsed=%d status=%d error=%d "
+                "elapsed=%llums received=%d waitInterrupts=%u readInterrupts=%u\n",
+                request->message.request.command, request->message.request.target, cseq != NULL ? cseq : "?",
+                ret, ret ? response->message.response.statusCode : 0, *error,
+                (unsigned long long)(PltGetMillis() - receiveStartedAtMs), offset,
+                interruptedWaits, interruptedReads);
+    }
     if (serializedMessage != NULL) {
         free(serializedMessage);
     }
